@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use std::fmt;
@@ -16,8 +16,8 @@ use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use tokio::net::TcpStream;
 #[cfg(target_os = "linux")]
-use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, timeout};
 #[cfg(target_os = "linux")]
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
@@ -30,7 +30,7 @@ use crate::auth::credentials;
 use crate::auth::{KeyRing, ReplayGuard};
 #[cfg(target_os = "linux")]
 use crate::protocol::{
-    CLOSE, FrameReader, MAX_PACKET, PACKET, PING, PONG_FRAME, append_packet, icmp_reply,
+    CLOSE, FrameReader, MAX_PACKET, PACKET, PING, PONG, PONG_FRAME, append_packet, icmp_reply,
 };
 #[cfg(target_os = "linux")]
 use crate::tun::Tun;
@@ -41,6 +41,10 @@ const UPGRADE: &[u8] =
 #[cfg(target_os = "linux")]
 const PUBLIC_PAGE: &[u8] = b"<!doctype html><title>Service</title><p>Service available.</p>";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const LEGACY_TCP_MARKER: &str = "lab-packet/1";
 
 #[derive(Debug)]
@@ -405,6 +409,7 @@ async fn relay_checked<S: AsyncRead + AsyncWrite + Unpin>(
     let (reader, mut writer) = io::split(stream);
     let mut reader = FrameReader::new(reader);
     let (pongs, mut control) = mpsc::channel::<()>(16);
+    let (last_pong, last_pong_rx) = watch::channel(Instant::now());
     let from_tls = async {
         loop {
             match reader.next().await? {
@@ -418,6 +423,9 @@ async fn relay_checked<S: AsyncRead + AsyncWrite + Unpin>(
                 (PING, _) => {
                     pongs.send(()).await?;
                 }
+                (PONG, _) => {
+                    last_pong.send_replace(Instant::now());
+                }
                 (CLOSE, _) => return Ok(()),
                 _ => {}
             }
@@ -426,10 +434,16 @@ async fn relay_checked<S: AsyncRead + AsyncWrite + Unpin>(
     let to_tls = async {
         let mut packet = vec![0; MAX_PACKET];
         let mut frames = Vec::with_capacity(64 * 1024);
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
         loop {
             tokio::select! {
                 biased;
                 Some(()) = control.recv() => send(&mut writer, PONG_FRAME).await?,
+                _ = heartbeat.tick() => {
+                    send(&mut writer, &[PING, 0, 0]).await?;
+                }
                 result = tun.batch(&mut packet, &mut frames, source) => {
                     result?;
                     send(&mut writer, &frames).await?;
@@ -438,9 +452,16 @@ async fn relay_checked<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
+    let watchdog = async {
+        loop {
+            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            ensure!(last_pong_rx.borrow().elapsed() < HEARTBEAT_TIMEOUT, "tunnel heartbeat timed out");
+        }
+    };
     tokio::select! {
         result = from_tls => result,
         result = to_tls => result,
+        result = watchdog => result,
     }
 }
 
